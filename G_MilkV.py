@@ -121,8 +121,8 @@ class HardwareInput:
         return xs[samples // 2], ys[samples // 2]
 
     def _axis_dir(self, val, center):
-        # Ignore axis if pin appears floating/disconnected (timed out at 8000)
-        if center >= 7500 or val >= 7500:
+        # Only ignore axis if resting center itself timed out (disconnected pin)
+        if center >= 7500:
             return 0
         deadzone = max(20, int(center * 0.35))
         if val < center - deadzone:
