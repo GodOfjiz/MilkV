@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Tiangong Space Station (NORAD 48274) Live Orbital Tracker
-Hardware: Milk-V / Raspberry Pi OS + Attached Display + GPIO Buttons + RC Joystick
+Hardware: Milk-V / Raspberry Pi OS + Attached Display + 6 GPIO Buttons
 """
 
 import math
@@ -12,7 +12,6 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pygame
-import RPi.GPIO as GPIO
 from astropy import units as u
 from astropy.coordinates import Angle
 from gpiozero import Button
@@ -27,15 +26,16 @@ load = Loader(DATA_DIR)
 
 CELESTRAK_URL = "https://celestrak.org/NORAD/elements/gp.php?CATNR=48274&FORMAT=tle"
 TLE_FILENAME = "tiangong_48274.tle"
+LOCAL_TLE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), TLE_FILENAME)
 
-# Fallback TLE in case the board is offline
+# Fallback TLE in case both local file and internet are unavailable
 FALLBACK_TLE = (
     "CSS (TIANHE)",
     "1 48274U 21035A   26340.13684289  .00021095  00000-0  25603-3 0  9998",
     "2 48274  41.4712 356.9967 0008098   4.9165 355.1752 15.60065721320029",
 )
 
-# Default Observer: Hong Kong (adjustable in real-time with Joystick)
+# Default Observer: Hong Kong
 DEFAULT_LAT = 22.3193
 DEFAULT_LON = 114.1694
 
@@ -67,14 +67,10 @@ CONTINENTS = [
 
 
 # ============================================================================
-# 2. HARDWARE INPUT HANDLER (test_keyboard.py + test_joystick_step2.py)
+# 2. HARDWARE INPUT HANDLER (test_keyboard.py - gpiozero only)
 # ============================================================================
 class HardwareInput:
     def __init__(self, callbacks):
-        self.callbacks = callbacks
-        self.running = True
-
-        # --- Buttons from test_keyboard.py (gpiozero) ---
         self.btn_b = Button(19, pull_up=True, bounce_time=0.05)      # Button B
         self.btn_a = Button(26, pull_up=True, bounce_time=0.05)      # Button A
         self.btn_up = Button(0, pull_up=True, bounce_time=0.05)      # Up arrow
@@ -89,64 +85,16 @@ class HardwareInput:
         self.btn_left.when_pressed = lambda: callbacks["on_left"]()
         self.btn_right.when_pressed = lambda: callbacks["on_right"]()
 
-        # --- RC Joystick from test_joystick_step2.py (RPi.GPIO) ---
-        GPIO.setmode(GPIO.BCM)
-        self.PIN_X = 17
-        self.PIN_Y = 27
-        self.joy_dx = 0
-        self.joy_dy = 0
-
-        # Auto-calibrate resting center (don't touch joystick for ~0.3s on boot)
-        self.center_x, self.center_y = self._calibrate_center()
-        print(f"Joystick calibrated: center_x={self.center_x}, center_y={self.center_y}")
-
-        self.joy_thread = threading.Thread(target=self._joystick_loop, daemon=True)
-        self.joy_thread.start()
-
-    def _read_rc(self, pin):
-        count = 0
-        GPIO.setup(pin, GPIO.OUT)
-        GPIO.output(pin, GPIO.LOW)
-        time.sleep(0.02)
-        GPIO.setup(pin, GPIO.IN)
-        while GPIO.input(pin) == GPIO.LOW:
-            count += 1
-            if count > 8000:
-                break
-        return count
-
-    def _calibrate_center(self, samples=8):
-        xs = sorted(self._read_rc(self.PIN_X) for _ in range(samples))
-        ys = sorted(self._read_rc(self.PIN_Y) for _ in range(samples))
-        return xs[samples // 2], ys[samples // 2]
-
-    def _axis_dir(self, val, center):
-        # Only ignore axis if resting center itself timed out (disconnected pin)
-        if center >= 7500:
-            return 0
-        deadzone = max(20, int(center * 0.35))
-        if val < center - deadzone:
-            return 1
-        if val > center + deadzone:
-            return -1
-        return 0
-
-    def _joystick_loop(self):
-        while self.running:
-            try:
-                val_x = self._read_rc(self.PIN_X)
-                val_y = self._read_rc(self.PIN_Y)
-                self.joy_dx = self._axis_dir(val_x, self.center_x)
-                self.joy_dy = self._axis_dir(val_y, self.center_y)
-            except Exception:
-                self.joy_dx = 0
-                self.joy_dy = 0
-            time.sleep(0.06)
-
     def cleanup(self):
-        self.running = False
-        time.sleep(0.1)
-        GPIO.cleanup()
+        for btn in (
+            self.btn_b,
+            self.btn_a,
+            self.btn_up,
+            self.btn_left,
+            self.btn_down,
+            self.btn_right,
+        ):
+            btn.close()
 
 
 # ============================================================================
@@ -160,22 +108,33 @@ class TiangongEngine:
         self.load_tle(force_download=False)
 
     def load_tle(self, force_download=False):
-        tle_path = os.path.join(DATA_DIR, TLE_FILENAME)
-        if force_download and os.path.exists(tle_path):
-            os.remove(tle_path)
+        if not force_download and os.path.exists(LOCAL_TLE_PATH):
+            try:
+                with open(LOCAL_TLE_PATH, "r", encoding="utf-8") as f:
+                    lines = [ln.strip() for ln in f if ln.strip()]
+                if len(lines) >= 3:
+                    self.sat = EarthSatellite(lines[1], lines[2], lines[0], self.ts)
+                    self.tle_source = "Local File"
+                    return
+            except Exception:
+                pass
 
+        # Local file missing (or force_download=True): download from CelesTrak
         try:
-            if not os.path.exists(tle_path) or (
-                time.time() - os.path.getmtime(tle_path) > 86400
-            ):
-                load.download(CELESTRAK_URL, filename=TLE_FILENAME)
+            downloaded_path = os.path.join(DATA_DIR, TLE_FILENAME)
+            if os.path.exists(downloaded_path):
+                os.remove(downloaded_path)
+            load.download(CELESTRAK_URL, filename=TLE_FILENAME)
 
-            with open(tle_path, "r", encoding="utf-8") as f:
-                lines = [ln.strip() for ln in f if ln.strip()]
+            with open(downloaded_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            with open(LOCAL_TLE_PATH, "w", encoding="utf-8") as f:
+                f.write(content)
 
+            lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
             if len(lines) >= 3:
                 self.sat = EarthSatellite(lines[1], lines[2], lines[0], self.ts)
-                self.tle_source = "CelesTrak Live"
+                self.tle_source = "CelesTrak Downloaded"
                 return
         except Exception:
             pass
@@ -183,7 +142,7 @@ class TiangongEngine:
         self.sat = EarthSatellite(
             FALLBACK_TLE[1], FALLBACK_TLE[2], FALLBACK_TLE[0], self.ts
         )
-        self.tle_source = "Offline Fallback"
+        self.tle_source = "Built-in Fallback"
 
     def get_state(self, dt_utc, obs_lat, obs_lon):
         t = self.ts.from_datetime(dt_utc)
@@ -293,8 +252,6 @@ class TiangongApp:
             ).start()
         else:
             self.time_offset_min = 0
-            self.obs_lat = DEFAULT_LAT
-            self.obs_lon = DEFAULT_LON
             self.zoom_level = 1
 
     def on_up(self):
@@ -353,7 +310,7 @@ class TiangongApp:
             if map_rect.top <= y <= map_rect.bottom:
                 pygame.draw.line(self.screen, (22, 36, 58), (map_rect.left, y), (map_rect.right, y))
 
-        # Continents (shift whole polygon by -360, 0, or +360 to prevent wrapping tears)
+        # Continents
         for poly in CONTINENTS:
             avg_lon = sum(lon for lon, _ in poly) / len(poly)
             shift = 0.0
@@ -369,7 +326,7 @@ class TiangongApp:
             pygame.draw.polygon(self.screen, (28, 52, 48), pts)
             pygame.draw.lines(self.screen, (60, 115, 95), True, pts, 1)
 
-        # Ground Track (split at antimeridian wrap)
+        # Ground Track
         prev_pt = None
         prev_lon = None
         for idx, (tlat, tlon) in enumerate(track):
@@ -384,7 +341,7 @@ class TiangongApp:
             prev_pt = pt
             prev_lon = tlon
 
-        # Observer Crosshair (Joystick controlled)
+        # Observer Marker (Hong Kong)
         ox, oy = self.latlon_to_xy(self.obs_lat, self.obs_lon, map_rect, center_lat, center_lon)
         pygame.draw.circle(self.screen, (80, 240, 150), (ox, oy), 6, 2)
         pygame.draw.line(self.screen, (80, 240, 150), (ox - 10, oy), (ox + 10, oy), 1)
@@ -487,10 +444,6 @@ class TiangongApp:
                     elif event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
                         running = False
 
-                if self.hw.joy_dx != 0 or self.hw.joy_dy != 0:
-                    self.obs_lon = ((self.obs_lon + self.hw.joy_dx * 1.5 + 180) % 360) - 180
-                    self.obs_lat = max(-85.0, min(85.0, self.obs_lat + self.hw.joy_dy * 1.5))
-
                 dt_utc = datetime.now(timezone.utc) + timedelta(minutes=self.time_offset_min)
                 state = self.engine.get_state(dt_utc, self.obs_lat, self.obs_lon)
                 track = self.engine.get_ground_track(dt_utc)
@@ -514,7 +467,7 @@ class TiangongApp:
                     f"Alt: {state['alt_km']:.1f} km  Vel: {state['vel_kms']:.2f} km/s  "
                     f"| Obs({self.obs_lat:.1f}°, {self.obs_lon:.1f}°)"
                 )
-                hud2 = "[A] Mode  [B] Reset/TLE  [Left/Right] Time -/+10m  [Up/Down] Zoom/Scroll  [Joystick] Move Observer"
+                hud2 = "[A] Mode  [B] Reset/TLE  [Left/Right] Time -/+10m  [Up/Down] Zoom/El Ring/Scroll"
                 self.screen.blit(self.font_md.render(hud1, True, (210, 230, 255)), (20, self.height - 62))
                 self.screen.blit(self.font_sm.render(hud2, True, (130, 160, 195)), (20, self.height - 32))
 
