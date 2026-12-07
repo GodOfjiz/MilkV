@@ -93,10 +93,12 @@ class HardwareInput:
         GPIO.setmode(GPIO.BCM)
         self.PIN_X = 17
         self.PIN_Y = 27
-        self.LOW_THRESHOLD = 30
-        self.HIGH_THRESHOLD = 200
         self.joy_dx = 0
         self.joy_dy = 0
+
+        # Auto-calibrate resting center (don't touch joystick for ~0.3s on boot)
+        self.center_x, self.center_y = self._calibrate_center()
+        print(f"Joystick calibrated: center_x={self.center_x}, center_y={self.center_y}")
 
         self.joy_thread = threading.Thread(target=self._joystick_loop, daemon=True)
         self.joy_thread.start()
@@ -113,28 +115,32 @@ class HardwareInput:
                 break
         return count
 
+    def _calibrate_center(self, samples=8):
+        xs = sorted(self._read_rc(self.PIN_X) for _ in range(samples))
+        ys = sorted(self._read_rc(self.PIN_Y) for _ in range(samples))
+        return xs[samples // 2], ys[samples // 2]
+
+    def _axis_dir(self, val, center):
+        # Ignore axis if pin appears floating/disconnected (timed out at 8000)
+        if center >= 7500 or val >= 7500:
+            return 0
+        deadzone = max(20, int(center * 0.35))
+        if val < center - deadzone:
+            return 1
+        if val > center + deadzone:
+            return -1
+        return 0
+
     def _joystick_loop(self):
         while self.running:
             try:
                 val_x = self._read_rc(self.PIN_X)
                 val_y = self._read_rc(self.PIN_Y)
-
-                dx = 0
-                if val_x < self.LOW_THRESHOLD:
-                    dx = 1     # Right
-                elif val_x > self.HIGH_THRESHOLD:
-                    dx = -1    # Left
-
-                dy = 0
-                if val_y < self.LOW_THRESHOLD:
-                    dy = 1     # Up (North)
-                elif val_y > self.HIGH_THRESHOLD:
-                    dy = -1    # Down (South)
-
-                self.joy_dx = dx
-                self.joy_dy = dy
+                self.joy_dx = self._axis_dir(val_x, self.center_x)
+                self.joy_dy = self._axis_dir(val_y, self.center_y)
             except Exception:
-                pass
+                self.joy_dx = 0
+                self.joy_dy = 0
             time.sleep(0.06)
 
     def cleanup(self):
@@ -159,7 +165,6 @@ class TiangongEngine:
             os.remove(tle_path)
 
         try:
-            # Download or reuse cached TLE file
             if not os.path.exists(tle_path) or (
                 time.time() - os.path.getmtime(tle_path) > 86400
             ):
@@ -190,13 +195,11 @@ class TiangongEngine:
         alt_km = (subpoint.elevation.km * u.km).to(u.km).value
         vel_kms = (np.linalg.norm(geocentric.velocity.km_per_s) * (u.km / u.s)).value
 
-        # Observer relative position (Alt/Az)
         observer = wgs84.latlon(obs_lat, obs_lon)
         difference = self.sat - observer
         topocentric = difference.at(t)
         alt, az, distance = topocentric.altaz()
 
-        # Astropy formatted angles
         lat_str = Angle(lat * u.deg).to_string(unit=u.deg, precision=2)
         lon_str = Angle(lon * u.deg).to_string(unit=u.deg, precision=2)
 
@@ -230,13 +233,13 @@ class TiangongEngine:
         passes = []
         current = {}
         for ti, event in zip(times, events):
-            if event == 0:  # Rise
+            if event == 0:
                 current = {"rise": ti.utc_datetime()}
-            elif event == 1 and "rise" in current:  # Culmination
+            elif event == 1 and "rise" in current:
                 alt, az, _ = (self.sat - observer).at(ti).altaz()
                 current["max_el"] = alt.degrees
                 current["max_time"] = ti.utc_datetime()
-            elif event == 2 and "rise" in current:  # Set
+            elif event == 2 and "rise" in current:
                 current["set"] = ti.utc_datetime()
                 passes.append(current)
                 current = {}
@@ -250,7 +253,6 @@ class TiangongApp:
     def __init__(self):
         pygame.init()
         info = pygame.display.Info()
-        # Use 1024x600 or screen size; switch to pygame.FULLSCREEN if desired
         self.width = min(info.current_w, 1280)
         self.height = min(info.current_h, 720)
         self.screen = pygame.display.set_mode((self.width, self.height))
@@ -268,7 +270,6 @@ class TiangongApp:
         self.obs_lon = DEFAULT_LON
         self.min_el_ring = 10
         self.pass_scroll = 0
-        self.status_msg = "Live tracking active"
         self.last_pass_calc = 0
         self.cached_passes = []
 
@@ -287,7 +288,6 @@ class TiangongApp:
 
     def on_button_b(self):
         if self.mode == 2:
-            self.status_msg = "Refreshing TLE..."
             threading.Thread(
                 target=self.engine.load_tle, args=(True,), daemon=True
             ).start()
@@ -296,7 +296,6 @@ class TiangongApp:
             self.obs_lat = DEFAULT_LAT
             self.obs_lon = DEFAULT_LON
             self.zoom_level = 1
-            self.status_msg = "Reset to Live (Hong Kong)"
 
     def on_up(self):
         if self.mode == 0:
@@ -321,11 +320,13 @@ class TiangongApp:
         self.time_offset_min += 10
 
     # --- Coordinate Helpers ---
-    def latlon_to_xy(self, lat, lon, map_rect, center_lat=0.0, center_lon=0.0):
+    def latlon_to_xy(self, lat, lon, map_rect, center_lat=0.0, center_lon=0.0, wrap=True):
         span_lon = 360.0 / self.zoom_level
         span_lat = 180.0 / self.zoom_level
-        # Wrap relative longitude
-        dlon = ((lon - center_lon + 180.0) % 360.0) - 180.0
+        if wrap:
+            dlon = ((lon - center_lon + 180.0) % 360.0) - 180.0
+        else:
+            dlon = lon - center_lon
         x = map_rect.x + ((dlon + span_lon / 2.0) / span_lon) * map_rect.w
         y = map_rect.y + ((span_lat / 2.0 - (lat - center_lat)) / span_lat) * map_rect.h
         return int(x), int(y)
@@ -335,8 +336,12 @@ class TiangongApp:
         center_lat = 0.0 if self.zoom_level == 1 else self.obs_lat
         center_lon = 0.0 if self.zoom_level == 1 else self.obs_lon
 
+        if self.zoom_level > 1:
+            half_lat = 90.0 / self.zoom_level
+            center_lat = max(-90.0 + half_lat, min(90.0 - half_lat, center_lat))
+
         pygame.draw.rect(self.screen, (10, 18, 32), map_rect)
-        pygame.draw.rect(self.screen, (40, 70, 110), map_rect, 2)
+        self.screen.set_clip(map_rect)
 
         # Lat/Lon Grid
         for glon in range(-180, 181, 30):
@@ -348,9 +353,19 @@ class TiangongApp:
             if map_rect.top <= y <= map_rect.bottom:
                 pygame.draw.line(self.screen, (22, 36, 58), (map_rect.left, y), (map_rect.right, y))
 
-        # Continents
+        # Continents (shift whole polygon by -360, 0, or +360 to prevent wrapping tears)
         for poly in CONTINENTS:
-            pts = [self.latlon_to_xy(lat, lon, map_rect, center_lat, center_lon) for lon, lat in poly]
+            avg_lon = sum(lon for lon, _ in poly) / len(poly)
+            shift = 0.0
+            if avg_lon - center_lon > 180.0:
+                shift = -360.0
+            elif avg_lon - center_lon < -180.0:
+                shift = 360.0
+
+            pts = [
+                self.latlon_to_xy(lat, lon + shift, map_rect, center_lat, center_lon, wrap=False)
+                for lon, lat in poly
+            ]
             pygame.draw.polygon(self.screen, (28, 52, 48), pts)
             pygame.draw.lines(self.screen, (60, 115, 95), True, pts, 1)
 
@@ -359,49 +374,49 @@ class TiangongApp:
         prev_lon = None
         for idx, (tlat, tlon) in enumerate(track):
             pt = self.latlon_to_xy(tlat, tlon, map_rect, center_lat, center_lon)
-            if prev_pt is not None and abs(tlon - prev_lon) < 180:
+            if (
+                prev_pt is not None
+                and abs(tlon - prev_lon) < 180
+                and abs(pt[0] - prev_pt[0]) < map_rect.w * 0.5
+            ):
                 color = (90, 160, 255) if idx < len(track) // 3 else (255, 195, 70)
-                if map_rect.collidepoint(pt) or map_rect.collidepoint(prev_pt):
-                    pygame.draw.line(self.screen, color, prev_pt, pt, 2)
+                pygame.draw.line(self.screen, color, prev_pt, pt, 2)
             prev_pt = pt
             prev_lon = tlon
 
         # Observer Crosshair (Joystick controlled)
         ox, oy = self.latlon_to_xy(self.obs_lat, self.obs_lon, map_rect, center_lat, center_lon)
-        if map_rect.collidepoint(ox, oy):
-            pygame.draw.circle(self.screen, (80, 240, 150), (ox, oy), 6, 2)
-            pygame.draw.line(self.screen, (80, 240, 150), (ox - 10, oy), (ox + 10, oy), 1)
-            pygame.draw.line(self.screen, (80, 240, 150), (ox, oy - 10), (ox, oy + 10), 1)
+        pygame.draw.circle(self.screen, (80, 240, 150), (ox, oy), 6, 2)
+        pygame.draw.line(self.screen, (80, 240, 150), (ox - 10, oy), (ox + 10, oy), 1)
+        pygame.draw.line(self.screen, (80, 240, 150), (ox, oy - 10), (ox, oy + 10), 1)
 
         # Tiangong Position + Visibility Footprint
         sx, sy = self.latlon_to_xy(state["lat"], state["lon"], map_rect, center_lat, center_lon)
-        if map_rect.collidepoint(sx, sy):
-            footprint_r = int(28 * self.zoom_level)
-            pygame.draw.circle(self.screen, (255, 90, 90), (sx, sy), footprint_r, 1)
-            pygame.draw.circle(self.screen, (255, 70, 70), (sx, sy), 7)
-            lbl = self.font_sm.render("TIANGONG (CSS)", True, (255, 220, 220))
-            self.screen.blit(lbl, (sx + 10, sy - 8))
+        footprint_r = int(28 * self.zoom_level)
+        pygame.draw.circle(self.screen, (255, 90, 90), (sx, sy), footprint_r, 1)
+        pygame.draw.circle(self.screen, (255, 70, 70), (sx, sy), 7)
+        lbl = self.font_sm.render("TIANGONG (CSS)", True, (255, 220, 220))
+        self.screen.blit(lbl, (sx + 10, sy - 8))
+
+        self.screen.set_clip(None)
+        pygame.draw.rect(self.screen, (40, 70, 110), map_rect, 2)
 
     def draw_sky_radar(self, state, map_rect):
         cx, cy = map_rect.centerx, map_rect.centery
         radius = min(map_rect.w, map_rect.h) // 2 - 30
 
-        # Radar rings (0°, 30°, 60° elevation)
         for el in (0, 30, 60):
             r = int(radius * (90 - el) / 90)
             pygame.draw.circle(self.screen, (40, 80, 110), (cx, cy), r, 1)
-        # Highlight user-selected minimum elevation ring
         r_min = int(radius * (90 - self.min_el_ring) / 90)
         pygame.draw.circle(self.screen, (80, 200, 120), (cx, cy), r_min, 1)
 
-        # Cardinal axes
         pygame.draw.line(self.screen, (40, 80, 110), (cx - radius, cy), (cx + radius, cy), 1)
         pygame.draw.line(self.screen, (40, 80, 110), (cx, cy - radius), (cx, cy + radius), 1)
         for label, pos in [("N", (cx - 5, cy - radius - 20)), ("S", (cx - 5, cy + radius + 5)),
                            ("E", (cx + radius + 8, cy - 8)), ("W", (cx - radius - 20, cy - 8))]:
             self.screen.blit(self.font_md.render(label, True, (160, 200, 230)), pos)
 
-        # Plot Tiangong on Polar Alt-Az Radar
         el = state["obs_el"]
         az_rad = math.radians(state["obs_az"])
         if el >= 0:
@@ -412,7 +427,6 @@ class TiangongApp:
             status = f"VISIBLE IN SKY: El {el:.1f}° | Az {state['obs_az']:.1f}°"
             col = (100, 255, 140)
         else:
-            # Show direction on horizon edge if below horizon
             sx = int(cx + radius * math.sin(az_rad))
             sy = int(cy - radius * math.cos(az_rad))
             pygame.draw.circle(self.screen, (255, 160, 60), (sx, sy), 6, 2)
@@ -473,7 +487,6 @@ class TiangongApp:
                     elif event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
                         running = False
 
-                # Apply Joystick Observer Panning
                 if self.hw.joy_dx != 0 or self.hw.joy_dy != 0:
                     self.obs_lon = ((self.obs_lon + self.hw.joy_dx * 1.5 + 180) % 360) - 180
                     self.obs_lat = max(-85.0, min(85.0, self.obs_lat + self.hw.joy_dy * 1.5))
@@ -484,9 +497,8 @@ class TiangongApp:
 
                 self.screen.fill((8, 12, 22))
 
-                # Header Bar
                 mode_names = ["1: WORLD TRACK", "2: SKY RADAR", "3: TELEMETRY & PASSES"]
-                header = f"TIANGONG TRACKER | {mode_names[self.mode]} | T{self.time_offset_min:+d}m | {dt_utc.strftime('%H:%M:%S UTC')}"
+                header = f"TIANGONG TRACKER | {mode_names[self.mode]} | Zoom {self.zoom_level}x | T{self.time_offset_min:+d}m | {dt_utc.strftime('%H:%M:%S UTC')}"
                 self.screen.blit(self.font_lg.render(header, True, (255, 215, 90)), (20, 12))
 
                 map_rect = pygame.Rect(20, 52, self.width - 40, self.height - 125)
@@ -497,7 +509,6 @@ class TiangongApp:
                 else:
                     self.draw_telemetry(state, dt_utc, map_rect)
 
-                # Footer HUD
                 hud1 = (
                     f"Lat: {state['lat']:.2f}°  Lon: {state['lon']:.2f}°  "
                     f"Alt: {state['alt_km']:.1f} km  Vel: {state['vel_kms']:.2f} km/s  "
